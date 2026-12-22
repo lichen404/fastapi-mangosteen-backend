@@ -29,6 +29,7 @@
 4. 创建 .env 文件
   ```bash
   SECRET_KEY=secret
+  MAIL_FROM=your-account@qq.com
   MAIL_PASSWORD=qq邮箱申请的smtp授权码
   # 生产环境 Docker 部署时，POSTGRES_HOST 会在 docker-compose.yml 中自动覆盖为 'postgres'
   # 本地开发时请设置为 localhost 或 127.0.0.1

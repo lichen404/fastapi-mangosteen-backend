@@ -1,4 +1,5 @@
 from typing import Optional, List
+from pydantic import EmailStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +14,7 @@ class Settings(BaseSettings):
     """
 
     # 邮件发送相关
+    MAIL_FROM: EmailStr
     MAIL_PASSWORD: str = ""
 
     # JWT

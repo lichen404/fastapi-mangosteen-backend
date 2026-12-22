@@ -39,6 +39,7 @@ jobs:
             cd ~/apps/fastapi-mangosteen-backend
             # Write .env from GitHub Secrets (adjust list as needed)
             cat > .env << 'EOF'
+            MAIL_FROM=${{ secrets.MAIL_FROM }}
             MAIL_PASSWORD=${{ secrets.MAIL_PASSWORD }}
             SECRET_KEY=${{ secrets.SECRET_KEY }}
             POSTGRES_HOST=${{ secrets.POSTGRES_HOST }}
