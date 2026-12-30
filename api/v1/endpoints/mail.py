@@ -28,7 +28,8 @@ SMTP_HOST = "smtp.qq.com"
 
 # A newer request may have already replaced the code.
 REMOVE_IF_CURRENT = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
+local value = redis.call('get', KEYS[1])
+if value and string.sub(value, 1, 6) == ARGV[1] then
     return redis.call('del', KEYS[1])
 end
 return 0
@@ -36,14 +37,14 @@ return 0
 
 
 class EmailSchema(BaseModel):
-    email: EmailStr = Field(examples=["user@example.com"])
+    email: EmailStr = Field(max_length=128, examples=["user@example.com"])
 
 
 def generate_verification_code() -> str:
     return f"{secrets.randbelow(1_000_000):06d}"
 
 
-async def send_code(recipient: str, code: str, trace: str) -> None:
+def verification_message(recipient: str, code: str, trace: str) -> EmailMessage:
     message = EmailMessage()
     message["From"] = f"lichen <{settings.MAIL_FROM}>"
     message["To"] = recipient
@@ -52,63 +53,124 @@ async def send_code(recipient: str, code: str, trace: str) -> None:
     message["Message-ID"] = f"<{trace}@{settings.MAIL_FROM.rsplit('@', 1)[1]}>"
     message.set_content(f"你正在登录山竹记账，验证码是{code}，验证码五分钟内有效。")
 
-    client = SMTP(
-        hostname=SMTP_HOST, port=587, start_tls=True, validate_certs=True, timeout=10
-    )
-    started = monotonic()
-    stage = "connect_tls"
-    logger.info(
-        "smtp start id=%s host=%s domain=%s",
-        trace,
-        SMTP_HOST,
-        recipient.rsplit("@", 1)[1],
-    )
-    try:
-        async with asyncio.timeout(25):
-            await client.connect()
-            stage = "auth"
-            # QQ disconnects after a failed AUTH. Avoid masking its 535 with
-            # a second authentication attempt on the closed connection.
-            await client.ehlo()
-            await client.auth_login(settings.MAIL_FROM, settings.MAIL_PASSWORD)
-            stage = "send"
-            refused, reply = await client.send_message(message)
-            if refused:
-                raise SMTPRecipientsRefused(list(refused.values()))
-        # Only log an identifiable queue token, never the raw server reply.
-        queue = re.search(
-            r"(?:queued as |queue[ -]?id[=: ]+)([\w.-]+)", reply, re.IGNORECASE
-        )
-        logger.info(
-            "smtp accepted id=%s status=250 queue=%s elapsed_ms=%d",
-            trace,
-            queue[1] if queue else "-",
-            (monotonic() - started) * 1000,
-        )
-    except Exception as exc:
-        reason = (
-            exc.recipients[0]
-            if isinstance(exc, SMTPRecipientsRefused) and exc.recipients
-            else exc
-        )
-        logger.error(
-            "smtp failed id=%s stage=%s error=%s status=%s elapsed_ms=%d",
-            trace,
-            stage,
-            type(exc).__name__,
-            getattr(reason, "code", "-"),
-            (monotonic() - started) * 1000,
-        )
-        raise
-    finally:
-        try:
-            if client.is_connected:
-                await client.quit(timeout=2)
-        except (SMTPException, OSError) as exc:
-            # QUIT cannot undo a successful DATA response.
-            logger.warning("smtp quit failed id=%s error=%s", trace, type(exc).__name__)
-        finally:
+    return message
+
+
+class Mailer:
+    """Keep at most one authenticated idle connection per application worker."""
+
+    def __init__(self):
+        self.idle: SMTP | None = None
+        self.timer: asyncio.TimerHandle | None = None
+
+    def close(self):
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+        if self.idle:
+            self.idle.close()
+            self.idle = None
+
+    async def _take_idle(self) -> SMTP | None:
+        # Detach before awaiting so concurrent sends never share a session.
+        client, self.idle = self.idle, None
+        self.close()
+        if client is not None:
+            try:
+                if client.is_connected and (await client.noop(timeout=1)).code == 250:
+                    return client
+            except (SMTPException, OSError):
+                pass
+            except asyncio.CancelledError:
+                client.close()
+                raise
             client.close()
+        return None
+
+    async def _connect(self, trace: str) -> SMTP:
+        # Fallback is only safe before authentication and message submission.
+        for port in (465, 587):
+            client = SMTP(
+                hostname=SMTP_HOST,
+                port=port,
+                use_tls=port == 465,
+                start_tls=port == 587,
+                validate_certs=True,
+                timeout=10,
+            )
+            try:
+                async with asyncio.timeout(5):
+                    await client.connect()
+                    await client.ehlo()
+                return client
+            except (SMTPException, OSError) as exc:
+                client.close()
+                if port == 587:
+                    raise
+                logger.warning(
+                    "smtp connect failed id=%s port=465 error=%s fallback=587",
+                    trace,
+                    type(exc).__name__,
+                )
+            except asyncio.CancelledError:
+                client.close()
+                raise
+        raise RuntimeError("No SMTP port configured")
+
+    async def send(self, message: EmailMessage, trace: str):
+        start = monotonic()
+        stage = "connect_tls"
+        client = None
+        try:
+            async with asyncio.timeout(20):
+                client = await self._take_idle()
+                reused = client is not None
+                if client is None:
+                    client = await self._connect(trace)
+                    stage = "auth"
+                    await client.auth_login(settings.MAIL_FROM, settings.MAIL_PASSWORD)
+                ready = monotonic()
+                stage = "send"
+                # Never automatically resend after DATA: a timeout can hide acceptance.
+                refused, reply = await client.send_message(message)
+                if refused:
+                    raise SMTPRecipientsRefused(list(refused.values()))
+            queue = re.search(
+                r"(?:queued as |queue[ -]?id[=: ]+)([\w.-]+)", reply, re.IGNORECASE
+            )
+            end = monotonic()
+            logger.info(
+                "smtp accepted id=%s status=250 queue=%s port=%s reused=%s setup_ms=%d send_ms=%d elapsed_ms=%d",
+                trace,
+                queue[1] if queue else "-",
+                client.port,
+                reused,
+                (ready - start) * 1000,
+                (end - ready) * 1000,
+                (end - start) * 1000,
+            )
+            if client.is_connected and self.idle is None:
+                self.idle = client
+                self.timer = asyncio.get_running_loop().call_later(120, self.close)
+                client = None
+        except Exception as exc:
+            reason = (
+                exc.recipients[0]
+                if isinstance(exc, SMTPRecipientsRefused) and exc.recipients
+                else exc
+            )
+            logger.error(
+                "smtp failed id=%s stage=%s error=%s status=%s elapsed_ms=%d",
+                trace,
+                stage,
+                type(exc).__name__,
+                getattr(reason, "code", "-"),
+                (monotonic() - start) * 1000,
+            )
+            raise
+        finally:
+            if client is not None:
+                client.close()
 
 
 @mail.post("/validation_codes", summary="发送验证码")
@@ -116,6 +178,7 @@ async def send_code(recipient: str, code: str, trace: str) -> None:
 async def send_validation_code(
     request: Request, email: EmailSchema, redis: Annotated[Redis, Depends(get_redis)]
 ) -> JSONResponse:
+    started = monotonic()
     trace = uuid4().hex
     code = generate_verification_code()
     try:
@@ -125,7 +188,12 @@ async def send_validation_code(
         raise HTTPException(503, "验证码服务暂时不可用，请稍后重试") from None
 
     try:
-        await send_code(email.email, code, trace)
+        logger.info(
+            "otp ready id=%s redis_ms=%d", trace, (monotonic() - started) * 1000
+        )
+        await request.app.state.mailer.send(
+            verification_message(email.email, code, trace), trace
+        )
     except (SMTPException, OSError, ValueError) as exc:
         try:
             await asyncio.wait_for(

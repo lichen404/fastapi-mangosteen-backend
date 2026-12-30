@@ -3,8 +3,10 @@ services:
   web:
     build: .
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
     ports:
       - "3000:8000"
     environment:
@@ -22,6 +24,11 @@ services:
     container_name: my-redis-container
   postgres:
     image: postgres:16-alpine
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
     container_name: postgres
     ports:
       - "5432:5432"

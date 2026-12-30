@@ -1,20 +1,35 @@
 """
 create app
 """
+
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from tortoise.contrib.fastapi import register_tortoise
 from slowapi.middleware import SlowAPIMiddleware
-from settings import TORTOISE_ORM
-from .v1.endpoints.mail import limiter
-from .v1 import v1
+from tortoise.contrib.fastapi import register_tortoise
+
 from core import settings
+from core.redis import create_redis
+from settings import TORTOISE_ORM
+
+from .v1 import v1
+from .v1.endpoints.mail import Mailer, limiter
 
 
-app = FastAPI(title=settings.TITLE, description=settings.DESC)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.redis = create_redis()
+    app.state.mailer = Mailer()
+    try:
+        yield
+    finally:
+        app.state.mailer.close()
+        await app.state.redis.aclose()
 
 
+app = FastAPI(title=settings.TITLE, description=settings.DESC, lifespan=lifespan)
 
 
 # 定制错误信息的异常处理器
@@ -25,14 +40,11 @@ async def custom_http_exception_handler(request: Request, exc: HTTPException):
             status_code=exc.status_code,
             content={
                 "error": "请求太快，请稍后再试",
-            }
+            },
         )
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={
-            "error": str(exc.detail)
-        }
-    )
+    return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)})
+
+
 # 添加 SlowAPIMiddleware 中间件（先加 = 内层，后被 CORS 包裹）
 app.add_middleware(SlowAPIMiddleware)
 
@@ -50,7 +62,4 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-register_tortoise(
-    app,
-    config=TORTOISE_ORM
-)
+register_tortoise(app, config=TORTOISE_ORM)

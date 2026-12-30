@@ -31,20 +31,19 @@
   SECRET_KEY=secret
   MAIL_FROM=your-account@qq.com
   MAIL_PASSWORD=qq邮箱申请的smtp授权码
-  # 生产环境 Docker 部署时，POSTGRES_HOST 会在 docker-compose.yml 中自动覆盖为 'postgres'
-  # 本地开发时请设置为 localhost 或 127.0.0.1
-  POSTGRES_HOST=localhost
+  # Compose 内的后端通过服务名连接数据库。本机直接运行后端时改为 localhost。
+  POSTGRES_HOST=postgres
   POSTGRES_PORT=5432
   POSTGRES_DB=mangosteen
   POSTGRES_USER=mangosteen
   POSTGRES_PASSWORD=mangosteen
   ```
 5. 执行 `docker-compose up -d --build`
-   > 注意：容器启动时会自动执行 `aerich upgrade` 进行数据库迁移。
+   > 容器会等待 PostgreSQL 就绪，执行 `aerich upgrade`，成功后再启动服务。
 6. 访问 http://localhost:3000/docs
 
 ### 本地开发使用 Postgres
-若本地需要使用 Postgres 而不是 SQLite，可设置环境变量或在 `.env` 中添加：
+直接在本机运行后端时，可设置环境变量或在 `.env` 中添加：
 ```bash
 POSTGRES_HOST=127.0.0.1
 POSTGRES_PORT=5432
@@ -53,16 +52,19 @@ POSTGRES_USER=mangosteen
 POSTGRES_PASSWORD=mangosteen
 ```
 ### 迁移 (Aerich)
-首次初始化（若之前是 SQLite，建议重新建库）：
+新建或更新本地 PostgreSQL 数据库时，在后端根目录运行
 ```bash
-poetry run aerich init -t settings.TORTOISE_ORM
-poetry run aerich init-db
+poetry run aerich upgrade
 ```
 之后模型变更：
 ```bash
 poetry run aerich migrate
 poetry run aerich upgrade
 ```
+
+### 邮件耗时
+
+登录页发送验证码时，后端优先使用 QQ SMTP 的 465 端口，建连失败时改用 587 STARTTLS。发件账号需要能使用 QQ SMTP。每个进程最多保留一个空闲连接，120 秒后释放。日志中用同一个请求 ID 关联 Redis 耗时 `redis_ms`、连接准备耗时 `setup_ms` 和 SMTP 提交耗时 `send_ms`。返回成功表示 SMTP 已接受邮件，实际收件时间取决于邮件投递。
 
 ### 前端对接
 访问 `http://localhost:3000/openapi.json` 获取接口文档，可将其保存为 `openapi.json` 提供给前端 Copilot 使用。
